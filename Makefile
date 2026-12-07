@@ -29,6 +29,7 @@ check: benchmark_options_test
 # and the FP32 split-K reduction, as well as every candidate's output check.
 check-cuda: gemm_bench
 	./gemm_bench --m 40 --n 72 --k 120 --iterations 2 --trials 1 --warmup 1 --lt-algorithms 4 --split-k 1,3,5
+	./gemm_bench --m 40 --n 72 --k 120 --iterations 2 --trials 1 --warmup 1 --lt-algorithms 4 --split-k 1,3,5 --flush-l2 0
 
 clean:
 	rm -f gpu gemm_bench benchmark_options_test

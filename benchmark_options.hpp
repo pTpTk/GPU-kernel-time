@@ -18,7 +18,7 @@ struct BenchmarkOptions {
     std::size_t workspace_bytes = std::size_t(256) << 20;
     std::vector<int> split_k{1, 2, 4, 8, 16};
     std::string backend = "all", csv;
-    bool help = false;
+    bool flush_l2 = true, help = false;
 };
 
 inline int parse_integer(std::string const& value, std::string const& name,
@@ -59,6 +59,7 @@ inline BenchmarkOptions parse_options(int argc, char** argv) {
         else if (key == "--iterations") o.iterations = parse_integer(value, key);
         else if (key == "--trials") o.trials = parse_integer(value, key);
         else if (key == "--lt-algorithms") o.lt_algorithms = parse_integer(value, key, 1, 4096);
+        else if (key == "--flush-l2") o.flush_l2 = parse_integer(value, key, 0, 1) != 0;
         else if (key == "--workspace-mib")
             o.workspace_bytes = checked_product(parse_integer(value, key, 0), std::size_t(1) << 20);
         else if (key == "--backend") {
@@ -99,8 +100,9 @@ Target: NVIDIA RTX PRO 6000 Blackwell (SM120); dimensions must be multiples of 8
   --lt-algorithms COUNT cuBLASLt heuristic candidates (default 64)
   --split-k LIST        CUTLASS split counts (default 1,2,4,8,16)
   --warmup COUNT        Untimed calls per candidate (default 5)
-  --iterations COUNT    Calls per timed CUDA graph (default 50)
-  --trials COUNT        Timed graph replays; report median (default 5)
+  --flush-l2 0|1        Evict L2 before each GEMM, outside timing (default 1)
+  --iterations COUNT    Individually timed GEMMs per CUDA graph (default 50)
+  --trials COUNT        Graph replays; median of per-replay means (default 5)
   --csv PATH            Write valid configurations and timings to CSV
   --help                Show this help
 )";

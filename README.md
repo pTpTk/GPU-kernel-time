@@ -31,6 +31,9 @@ make benchmark CUTLASS_DIR=/path/to/cutlass
   --lt-algorithms 128 --split-k 1,2,4,8,16,32 \
   --workspace-mib 256 --iterations 100 --trials 7 --csv results.csv
 
+# Compare against reused-input, warm-cache measurements.
+./gemm_bench --flush-l2 0 --csv warm-results.csv
+
 ./gemm_bench --help
 ```
 
@@ -69,13 +72,27 @@ infinities. The output buffer is filled with NaNs before validation to detect
 missing writes. Timed outputs are checked again after graph replay. Inputs are
 deterministic, signed, exactly representable BF16 values.
 
-Timings use CUDA events around CUDA graph replays, with warmups and graph
-creation outside the measured region. Defaults: 50 GEMMs per graph, 5 timed
-replays, and the median per-GEMM latency. Graphs avoid host launch gaps for small
-GEMMs. Input buffers are reused, so these are steady-state cache measurements;
-there is no cache flush between GEMMs. Allocation, input initialization,
-reference calculation, validation, heuristic selection, and host transfers are
-excluded. Reported TFLOP/s uses `2*M*N*K` operations.
+**L2 flushing is enabled by default.** Before each GEMM invocation, including
+warmups, a GPU kernel reads and writes a separate buffer four times the detected
+L2 cache size to evict the previous invocation's data. This allocation is
+separate from the GEMM workspace limit. The startup log reports both sizes;
+CSV records `flush_l2` and `l2_flush_bytes`. This is cache eviction through memory
+traffic, rather than a hardware cache invalidation. `--flush-l2 0` disables it
+for reused-input, steady-state cache measurements.
+
+Each graph contains `flush -> start event -> GEMM -> stop event` for every
+invocation. Timing-enabled external CUDA event nodes record each GEMM's latency
+inside the graph, **excluding the flush**. Defaults: 50 individually timed GEMMs
+per graph and 5 measured graph replays. Each replay's GEMM times are averaged;
+the reported latency is the median of those per-replay means. Graphs avoid host
+launch gaps. Warmups, graph creation, allocation, initialization, reference
+calculation, validation, heuristic selection, and host transfers are excluded.
+Reported TFLOP/s uses `2*M*N*K` operations.
+
+Flushing occurs between complete GEMM invocations. For a split-K implementation,
+the GEMM and its reduction remain one timed operation: there is no eviction
+between the partial GEMM and its dependent reduction, including any internal
+cuBLAS/cuBLASLt kernels.
 
 The program prints `BEST cuBLAS`, `BEST cuBLASLt`, `BEST CUTLASS`, and
 `BEST overall` with the winning configuration and its workspace requirement.
@@ -94,5 +111,6 @@ make check-cuda CUTLASS_DIR=/path/to/cutlass     # SM120 correctness smoke sweep
 ```
 
 The GPU smoke sweep uses M=40, N=72, K=120 and split counts 1, 3, and 5 to cover
-tile boundaries and K slices shorter than a mainloop tile. The full default
-sweep also validates the estimator's problem size.
+tile boundaries and K slices shorter than a mainloop tile, with L2 flushing
+both enabled and disabled. The full default sweep also validates the estimator's
+problem size.

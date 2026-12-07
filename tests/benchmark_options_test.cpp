@@ -16,6 +16,7 @@ BenchmarkOptions parse(std::initializer_list<char const*> values) {
 int main() {
     auto defaults = parse({"bench"});
     assert(defaults.m == 64 && defaults.n == 16384 && defaults.k == 4096);
+    assert(defaults.flush_l2);
     // Protect the promised correspondence with the existing estimator.
     std::ifstream source("main.cpp");
     assert(source);
@@ -27,12 +28,15 @@ int main() {
     auto custom = parse({"bench", "--m", "40", "--n", "72", "--k", "120",
                          "--backend", "cutlass", "--split-k", "5,1,3,3",
                          "--workspace-mib", "0", "--device", "2", "--csv", "results.csv",
-                         "--iterations", "2", "--trials", "1", "--warmup", "1", "--lt-algorithms", "4"});
+                         "--iterations", "2", "--trials", "1", "--warmup", "1", "--lt-algorithms", "4",
+                         "--flush-l2", "0"});
     assert(custom.m == 40 && custom.n == 72 && custom.k == 120);
     assert(custom.backend == "cutlass" && custom.workspace_bytes == 0 && custom.device == 2);
     assert((custom.split_k == std::vector<int>{1, 3, 5}));
     assert(custom.csv == "results.csv" && custom.iterations == 2 && custom.trials == 1);
     assert(custom.warmup == 1 && custom.lt_algorithms == 4);
+    assert(!custom.flush_l2);
+    assert(parse({"bench", "--flush-l2", "1"}).flush_l2);
     assert(parse({"bench", "--help"}).help);
 
     for (auto values : {
@@ -44,6 +48,7 @@ int main() {
             {"bench", "--split-k", "0"}, {"bench", "--split-k", "65536"},
             {"bench", "--workspace-mib", "-1"}, {"bench", "--backend", "bogus"},
             {"bench", "--iterations", "0"}, {"bench", "--trials", "0"},
+            {"bench", "--flush-l2", "2"}, {"bench", "--flush-l2", "-1"},
             {"bench", "--lt-algorithms", "4097"}}) {
         bool rejected = false;
         try { parse(values); } catch (std::invalid_argument const&) { rejected = true; }

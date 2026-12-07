@@ -17,6 +17,7 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <sstream>
 
 using BF16 = cutlass::bfloat16_t;
@@ -128,6 +129,47 @@ __global__ void compare(BF16 const* actual, BF16 const* expected,
 
 int grid_size(std::size_t count) { return static_cast<int>(std::min<std::size_t>((count + 255) / 256, 65535)); }
 
+// Read and write every cache line of a separate allocation larger than L2.
+// The resulting stores are observable, so the sweep cannot be optimized away.
+__global__ void evict_l2(uint4* buffer, std::size_t count) {
+    for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += std::size_t(gridDim.x) * blockDim.x) {
+        uint4 value = buffer[i];
+        // Vary the contents across addresses instead of sweeping uniform,
+        // highly compressible cache lines.
+        auto index = static_cast<std::uint32_t>(i);
+        value.x = (value.x + index + 1u) * 0x7feb352du;
+        value.y = (value.y + index + 2u) * 0x846ca68bu;
+        value.z = (value.z + index + 3u) * 0x9e3779b9u;
+        value.w = (value.w + index + 4u) * 0x85ebca6bu;
+        buffer[i] = value;
+    }
+}
+
+struct L2Flusher {
+    std::size_t bytes;
+    DeviceBuffer<uint4> buffer;
+
+    static std::size_t required_bytes(bool enabled, int l2_size) {
+        if (!enabled) return 0;
+        if (l2_size <= 0) throw std::runtime_error("device did not report an L2 cache size");
+        auto bytes = checked_product(std::size_t(l2_size), 4);
+        return (bytes + sizeof(uint4) - 1) / sizeof(uint4) * sizeof(uint4);
+    }
+
+    L2Flusher(bool enabled, int l2_size, cudaStream_t stream)
+        : bytes(required_bytes(enabled, l2_size)), buffer(bytes / sizeof(uint4)) {
+        if (bytes) CUDA_CHECK(cudaMemsetAsync(buffer.ptr, 0, bytes, stream));
+    }
+
+    void flush(cudaStream_t stream) const {
+        if (!bytes) return;
+        auto count = bytes / sizeof(uint4);
+        evict_l2<<<grid_size(count), 256, 0, stream>>>(buffer.ptr, count);
+        CUDA_CHECK(cudaGetLastError());
+    }
+};
+
 // Owns graph capture as well as the resulting graph, so an unsupported library
 // candidate cannot leave the stream in capture mode for subsequent candidates.
 struct CapturedGraph {
@@ -153,25 +195,38 @@ struct CapturedGraph {
 };
 
 double time_operation(std::function<void()> const& run, BenchmarkOptions const& o,
-                      cudaStream_t stream) {
-    for (int i = 0; i < o.warmup; ++i) run();
+                      cudaStream_t stream, L2Flusher const& flusher) {
+    for (int i = 0; i < o.warmup; ++i) {
+        flusher.flush(stream);
+        run();
+    }
     CUDA_CHECK(cudaStreamSynchronize(stream));
+    struct Interval { Event start, stop; };
+    auto intervals = std::make_unique<Interval[]>(o.iterations);
     CapturedGraph graph(stream);
-    for (int i = 0; i < o.iterations; ++i) run();
+    for (int i = 0; i < o.iterations; ++i) {
+        flusher.flush(stream);
+        // External records create actual graph event nodes. Default capture
+        // records only express dependencies and cannot provide these timings.
+        CUDA_CHECK(cudaEventRecordWithFlags(intervals[i].start.value, stream, cudaEventRecordExternal));
+        run();
+        CUDA_CHECK(cudaEventRecordWithFlags(intervals[i].stop.value, stream, cudaEventRecordExternal));
+    }
     graph.finish();
     // Upload/first-use costs stay outside the timed region.
     CUDA_CHECK(cudaGraphLaunch(graph.executable, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
-    Event start, stop;
     std::vector<double> times;
     for (int t = 0; t < o.trials; ++t) {
-        CUDA_CHECK(cudaEventRecord(start.value, stream));
         CUDA_CHECK(cudaGraphLaunch(graph.executable, stream));
-        CUDA_CHECK(cudaEventRecord(stop.value, stream));
-        CUDA_CHECK(cudaEventSynchronize(stop.value));
-        float milliseconds = 0;
-        CUDA_CHECK(cudaEventElapsedTime(&milliseconds, start.value, stop.value));
-        times.push_back(double(milliseconds) * 1000 / o.iterations);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        double total_microseconds = 0;
+        for (int i = 0; i < o.iterations; ++i) {
+            float milliseconds = 0;
+            CUDA_CHECK(cudaEventElapsedTime(&milliseconds, intervals[i].start.value, intervals[i].stop.value));
+            total_microseconds += double(milliseconds) * 1000;
+        }
+        times.push_back(total_microseconds / o.iterations);
     }
     std::sort(times.begin(), times.end());
     auto middle = times.size() / 2;
@@ -191,17 +246,20 @@ struct Benchmark {
     BF16 const* reference;
     BF16* output;
     std::size_t count;
+    L2Flusher const& flusher;
     DeviceBuffer<unsigned long long> errors{1};
     std::ofstream csv;
     std::vector<Result> results;
     int rejected = 0;
 
-    Benchmark(BenchmarkOptions const& options, cudaStream_t s, BF16 const* ref, BF16* out)
-        : o(options), stream(s), reference(ref), output(out), count(std::size_t(o.m) * o.n) {
+    Benchmark(BenchmarkOptions const& options, cudaStream_t s, BF16 const* ref, BF16* out,
+              L2Flusher const& cache_flusher)
+        : o(options), stream(s), reference(ref), output(out), count(std::size_t(o.m) * o.n),
+          flusher(cache_flusher) {
         if (!o.csv.empty()) {
             csv.open(o.csv);
             if (!csv) throw std::runtime_error("cannot open CSV: " + o.csv);
-            csv << "backend,config,m,n,k,split_k,workspace_bytes,median_us,tflops,validated\n";
+            csv << "backend,config,m,n,k,split_k,workspace_bytes,flush_l2,l2_flush_bytes,median_us,tflops,validated\n";
         }
     }
 
@@ -211,6 +269,7 @@ struct Benchmark {
             // A missed/partial write must fail validation, including at entries
             // whose reference is zero. 0xffff is a BF16 NaN.
             CUDA_CHECK(cudaMemsetAsync(output, 0xff, count * sizeof(BF16), stream));
+            flusher.flush(stream);
             run();
             CUDA_CHECK(cudaMemsetAsync(errors.ptr, 0, sizeof(*errors.ptr), stream));
             compare<<<grid_size(count), 256, 0, stream>>>(output, reference, count, errors.ptr);
@@ -219,7 +278,7 @@ struct Benchmark {
             CUDA_CHECK(cudaMemcpyAsync(&bad, errors.ptr, sizeof(bad), cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
             if (bad) throw Unsupported("validation failed at " + std::to_string(bad) + " elements");
-            double us = time_operation(run, o, stream);
+            double us = time_operation(run, o, stream, flusher);
             if (!std::isfinite(us) || us <= 0) throw std::runtime_error("invalid event timing");
             // Also check the output of the timed graph, not just the first call.
             CUDA_CHECK(cudaMemsetAsync(errors.ptr, 0, sizeof(*errors.ptr), stream));
@@ -235,7 +294,8 @@ struct Benchmark {
                       << " us  " << std::setw(8) << tflops << " TFLOP/s  PASS\n";
             if (csv.is_open()) {
                 csv << backend << ',' << name << ',' << o.m << ',' << o.n << ',' << o.k << ','
-                    << slices << ',' << workspace << ',' << std::setprecision(10) << us << ','
+                    << slices << ',' << workspace << ',' << int(o.flush_l2) << ',' << flusher.bytes << ','
+                    << std::setprecision(10) << us << ','
                     << tflops << ",true\n";
                 csv.flush();
                 if (!csv) throw std::runtime_error("failed to write CSV");
@@ -486,10 +546,14 @@ int main(int argc, char** argv) {
                   << props.multiProcessorCount << " SMs), CUDA runtime=" << runtime << " driver=" << driver << '\n'
                   << "M=" << o.m << " N=" << o.n << " K=" << o.k
                   << ", BF16 inputs/output, FP32 accumulation; alpha=1 beta=0\n"
-                  << "CUDA graphs: " << o.iterations << " GEMMs/replay, median of " << o.trials
-                  << " trials; reused inputs, steady-state cache; workspace limit=" << o.workspace_bytes << " bytes\n"
+                  << "CUDA graphs: " << o.iterations << " individually timed GEMMs/replay, median of " << o.trials
+                  << " per-replay means; workspace limit=" << o.workspace_bytes << " bytes\n"
                   << "CUTLASS parallel split-K includes FP32 partial writes and BF16 reduction in timing.\n";
         Stream stream;
+        L2Flusher flusher(o.flush_l2, props.l2CacheSize, stream.value);
+        std::cout << "L2 cache=" << props.l2CacheSize << " bytes; eviction buffer=" << flusher.bytes << " bytes; "
+                  << (o.flush_l2 ? "flush before every GEMM (excluded from timing)"
+                                 : "flushing disabled; reused inputs and steady-state cache") << '\n';
         DeviceBuffer<BF16> a(std::size_t(o.m) * o.k), b(std::size_t(o.k) * o.n);
         DeviceBuffer<BF16> d(std::size_t(o.m) * o.n), reference(std::size_t(o.m) * o.n);
         DeviceBuffer<std::uint8_t> workspace(o.workspace_bytes);
@@ -503,7 +567,7 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaGetLastError());
         BLAS_CHECK(baseline(blas, o, a.ptr, b.ptr, reference.ptr));
         check_cpu_reference(o, reference.ptr, stream.value);
-        Benchmark bench(o, stream.value, reference.ptr, d.ptr);
+        Benchmark bench(o, stream.value, reference.ptr, d.ptr, flusher);
         if (o.backend != "cutlass") sweep_cublas(bench, blas, a.ptr, b.ptr, workspace.ptr);
         if (o.backend != "cublas")
             sweep_cutlass(bench, a.ptr, b.ptr, workspace.ptr, props.sharedMemPerBlockOptin);
